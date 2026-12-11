@@ -65,6 +65,9 @@ public:
     */
     explicit Graphics (const Image& imageToDrawOnto);
 
+    /** Destructor. */
+    ~Graphics(); // SMODE C++23: defined in the .cpp, where LowLevelGraphicsContext is complete, an implicit or in-class defaulted destructor of this exported class instantiates the constexpr destructor of std::unique_ptr where LowLevelGraphicsContext is still incomplete
+
     //==============================================================================
     /** Changes the current drawing colour.
 

@@ -111,6 +111,8 @@ Graphics::Graphics (LowLevelGraphicsContext& internalContext) noexcept
 {
 }
 
+Graphics::~Graphics() = default; // SMODE C++23, see the declaration
+
 //==============================================================================
 void Graphics::resetToDefaultState()
 {
