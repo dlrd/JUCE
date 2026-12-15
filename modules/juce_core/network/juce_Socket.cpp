@@ -483,7 +483,7 @@ namespace SocketHelpers
         const String service (portNumber);
         const DWORD waitMillisecs = timeOutMillisecs < 0 ? INFINITE : (DWORD) timeOutMillisecs;
 
-        int error = GetAddrInfoExW (hostName.toWideCharPointer(), service.toWideCharPointer(), NS_ALL, nullptr,
+        int error = GetAddrInfoExW (hostName.toWideCharPointer(), service.toWideCharPointer(), NS_DNS, nullptr,
                                     &hints, &request->result, nullptr, &request->overlapped, nullptr, &cancelHandle);
 
         if (error == WSA_IO_PENDING)
