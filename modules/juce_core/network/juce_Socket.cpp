@@ -325,8 +325,10 @@ namespace SocketHelpers
         return (int) bytesRead;
     }
 
+    enum class Operation { read, write, connect };
+
     static int waitForReadiness (std::atomic<int>& handle, CriticalSection& readLock,
-                                 bool forReading, int timeoutMsecs) noexcept
+                                 Operation operation, int timeoutMsecs) noexcept
     {
         // avoid race-condition
         CriticalSection::ScopedTryLockType lock (readLock);
@@ -372,17 +374,24 @@ namespace SocketHelpers
             timeoutp = nullptr;
         }
 
-        fd_set rset, wset;
+        fd_set rset, wset, eset;
         FD_ZERO (&rset);
         FD_SET ((SOCKET) h, &rset);
         FD_ZERO (&wset);
         FD_SET ((SOCKET) h, &wset);
+        FD_ZERO (&eset);
+        FD_SET ((SOCKET) h, &eset);
 
+        const auto forReading = operation == Operation::read;
         fd_set* prset = forReading ? &rset : nullptr;
         fd_set* pwset = forReading ? nullptr : &wset;
 
+        // Winsock reports a failed connection attempt in the exception set. On a connected socket
+        // that set also reports urgent data, which mustn't end a wait to write.
+        fd_set* peset = operation == Operation::connect ? &eset : nullptr;
+
         // NB - need to use select() here as WSAPoll is broken on Windows
-        if (select ((int) h + 1, prset, pwset, nullptr, timeoutp) < 0 || hasErrorOccurred())
+        if (select ((int) h + 1, prset, pwset, peset, timeoutp) < 0 || hasErrorOccurred())
             return -1;
 
         const int res = FD_ISSET (h, forReading ? &rset : &wset) ? 1 : 0;
@@ -390,7 +399,7 @@ namespace SocketHelpers
           WSASetLastError(WSAETIMEDOUT); // Smode Tech: propagate error reason
         return res;
       #else
-        short eventsFlag = (forReading ? POLLIN : POLLOUT);
+        short eventsFlag = (operation == Operation::read ? POLLIN : POLLOUT);
         pollfd pfd { (SocketHandle) h, eventsFlag, 0 };
 
         int result = 0;
@@ -410,136 +419,60 @@ namespace SocketHelpers
       #endif
     }
 
-    static addrinfo* getAddressInfo (bool isDatagram, const String& hostName, int portNumber)
+   #if JUCE_WINDOWS
+    using AddressInfo = std::unique_ptr<ADDRINFOEXW, FunctionPointerDestructor<FreeAddrInfoExW>>;
+   #else
+    using AddressInfo = std::unique_ptr<addrinfo, FunctionPointerDestructor<freeaddrinfo>>;
+   #endif
+
+    static AddressInfo getAddressInfo (bool isDatagram, const String& hostName, int portNumber,
+                                       [[maybe_unused]] int timeOutMillisecs)
     {
-        struct addrinfo hints;
+        AddressInfo::element_type hints;
         zerostruct (hints);
 
-        hints.ai_family = AF_UNSPEC;
+        // An IPv4 socket can't send to an IPv6 address
+        hints.ai_family = isDatagram ? AF_INET : AF_UNSPEC;
         hints.ai_socktype = isDatagram ? SOCK_DGRAM : SOCK_STREAM;
         hints.ai_flags = AI_NUMERICSERV;
 
-        struct addrinfo* info = nullptr;
-
-        if (getaddrinfo (hostName.toRawUTF8(), String (portNumber).toRawUTF8(), &hints, &info) == 0)
-            return info;
-
-        return nullptr;
-    }
-
-   #if JUCE_WINDOWS
-    // SMODE TECH: conver ADDRINFOEXW to a new addrinfo that must be free by freeAddressInfoWithTimeout()
-    static addrinfo* convertToNewAddrInfo (const ADDRINFOEXW* source)
-    {
-        addrinfo* first = nullptr;
-        addrinfo** next = &first;
-
-        for (auto* i = source; i != nullptr; i = i->ai_next)
-        {
-            if (i->ai_addr == nullptr || i->ai_addrlen == 0)
-                continue;
-
-            auto* node = static_cast<addrinfo*> (std::calloc (1, sizeof (addrinfo)));
-            node->ai_flags = i->ai_flags;
-            node->ai_family = i->ai_family;
-            node->ai_socktype = i->ai_socktype;
-            node->ai_protocol = i->ai_protocol;
-            node->ai_addrlen = i->ai_addrlen;
-            node->ai_addr = static_cast<sockaddr*> (std::malloc (i->ai_addrlen));
-            std::memcpy (node->ai_addr, i->ai_addr, i->ai_addrlen);
-            *next = node;
-            next = &node->ai_next;
-        }
-
-        return first;
-    }
-   #endif
-
-    // SMODE TECH: a stream socket name resolution must not block its caller forever when the resolver stalls, so it is
-    // bounded by timeOutMillisecs on Windows (a negative value means no timeout). The synchronous GetAddrInfoExW rejects
-    // a timeout (WSAEINVAL), so the bounded form is the overlapped one: the calling thread waits on the completion event
-    // and cancels the request when the timeout expires, no extra thread involved. Release the result with freeAddressInfoWithTimeout()
-    static addrinfo* getAddressInfoWithTimeout (const String& hostName, int portNumber, int timeOutMillisecs)
-    {
-       #if JUCE_WINDOWS
-        ADDRINFOEXW hints;
-        zerostruct (hints);
-
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_NUMERICSERV;
-
-        // Heap allocated so that it can be abandoned when even the cancellation does not complete: the resolver
-        // may still write into it afterwards
-        struct Request
-        {
-            OVERLAPPED overlapped;
-            PADDRINFOEXW result;
-        };
-
-        auto* request = static_cast<Request*> (std::calloc (1, sizeof (Request)));
-        request->overlapped.hEvent = CreateEventW (nullptr, TRUE /* manual reset */, FALSE, nullptr);
-        HANDLE cancelHandle = nullptr;
+        AddressInfo::pointer info = nullptr;
         const String service (portNumber);
-        const DWORD waitMillisecs = timeOutMillisecs < 0 ? INFINITE : (DWORD) timeOutMillisecs;
 
-        int error = GetAddrInfoExW (hostName.toWideCharPointer(), service.toWideCharPointer(), NS_DNS, nullptr,
-                                    &hints, &request->result, nullptr, &request->overlapped, nullptr, &cancelHandle);
-
-        if (error == WSA_IO_PENDING)
-        {
-            if (WaitForSingleObject (request->overlapped.hEvent, waitMillisecs) == WAIT_OBJECT_0)
-            {
-                error = GetAddrInfoExOverlappedResult (&request->overlapped);
-            }
-            else
-            {
-                GetAddrInfoExCancel (&cancelHandle);
-                error = WSA_WAIT_TIMEOUT;
-
-                if (WaitForSingleObject (request->overlapped.hEvent, waitMillisecs) != WAIT_OBJECT_0)
-                {
-                    // The resolver is stalled beyond cancellation: abandon the request (and its event) on purpose,
-                    // freeing it could be a use after free when the completion is eventually posted
-                    WSASetLastError (error);
-                    return nullptr;
-                }
-            }
-        }
-
-        addrinfo* info = nullptr;
-
-        if (error == NO_ERROR)
-            info = convertToNewAddrInfo(request->result);
-        else
-            WSASetLastError (error); // propagate the resolution error (e.g. WSA_WAIT_TIMEOUT) to the caller
-
-        if (request->result != nullptr)
-            FreeAddrInfoExW (request->result);
-
-        CloseHandle (request->overlapped.hEvent);
-        std::free (request);
-        return info;
-       #else
-        ignoreUnused (timeOutMillisecs);
-        return getAddressInfo (false, hostName, portNumber);
-       #endif
-    }
-
-    // SMODE TECH: releases a chain returned by getAddressInfoWithTimeout()
-    static void freeAddressInfoWithTimeout(addrinfo* info)
-    {
        #if JUCE_WINDOWS
-        while (info != nullptr)
+        const std::unique_ptr<void, FunctionPointerDestructor<CloseHandle>> event { CreateEventW (nullptr, TRUE, FALSE, nullptr) };
+
+        if (event == nullptr)
+            return {};
+
+        OVERLAPPED overlapped;
+        zerostruct (overlapped);
+        overlapped.hEvent = event.get();
+
+        timeval timeout { timeOutMillisecs / 1000, (timeOutMillisecs % 1000) * 1000 };
+
+        const auto error = std::invoke ([&]
         {
-            auto* next = info->ai_next;
-            std::free (info->ai_addr);
-            std::free (info);
-            info = next;
-        }
+            // GetAddrInfoExW rejects a timeout unless the request is overlapped
+            const auto result = GetAddrInfoExW (hostName.toWideCharPointer(), service.toWideCharPointer(),
+                                                NS_DNS, nullptr, &hints, &info,
+                                                timeOutMillisecs > 0 ? &timeout : nullptr,
+                                                &overlapped, nullptr, nullptr);
+
+            if (result != WSA_IO_PENDING)
+                return result;
+
+            WaitForSingleObject (event.get(), INFINITE);
+            return GetAddrInfoExOverlappedResult (&overlapped);
+        });
+
+        if (error != 0)
+            WSASetLastError (error); // SMODE TECH: tell the caller why the lookup failed, WSAGetLastError() holds WSA_IO_PENDING otherwise, for (dlrd/Smode-Issues#7915)
        #else
-        freeaddrinfo (info);
+        const auto error = getaddrinfo (hostName.toRawUTF8(), service.toRawUTF8(), &hints, &info);
        #endif
+
+        return AddressInfo { error == 0 ? info : nullptr };
     }
 
     static bool connectSocket (std::atomic<int>& handle,
@@ -551,9 +484,9 @@ namespace SocketHelpers
     {
         bool success = false;
 
-        if (auto* info = getAddressInfoWithTimeout (hostName, portNumber, timeOutMillisecs)) // SMODE TECH: getAddressInfoWithTimeout instead of getAddressInfo for (dlrd/Smode-Issues#7915)
+        if (const auto info = getAddressInfo (false, hostName, portNumber, timeOutMillisecs))
         {
-            for (auto* i = info; i != nullptr; i = i->ai_next)
+            for (auto* i = info.get(); i != nullptr; i = i->ai_next)
             {
                 auto newHandle = socket (i->ai_family, i->ai_socktype, 0);
 
@@ -575,7 +508,7 @@ namespace SocketHelpers
                         {
                             std::atomic<int> cvHandle { (int) newHandle };
 
-                            if (waitForReadiness (cvHandle, readLock, false, timeOutMillisecs) == 1)
+                            if (waitForReadiness (cvHandle, readLock, Operation::connect, timeOutMillisecs) == 1)
                                 success = true;
                            #if JUCE_WINDOWS
                             else 
@@ -598,8 +531,6 @@ namespace SocketHelpers
                    #endif
                 }
             }
-
-            freeAddressInfoWithTimeout (info); // SMODE TECH freeAddressInfoWithTimeout instead of freeaddrinfo for (dlrd/Smode-Issues#7915)
 
             if (success)
             {
@@ -679,7 +610,9 @@ int StreamingSocket::write (const void* sourceBuffer, int numBytesToWrite)
 //==============================================================================
 int StreamingSocket::waitUntilReady (bool readyForReading, int timeoutMsecs)
 {
-    return connected ? SocketHelpers::waitForReadiness (handle, readLock, readyForReading, timeoutMsecs)
+    const auto operation = readyForReading ? SocketHelpers::Operation::read : SocketHelpers::Operation::write;
+
+    return connected ? SocketHelpers::waitForReadiness (handle, readLock, operation, timeoutMsecs)
                      : -1;
 }
 
@@ -820,6 +753,13 @@ bool StreamingSocket::isLocal() const noexcept
 
 //==============================================================================
 //==============================================================================
+struct DatagramSocket::ServerAddress
+{
+    String hostName;
+    int portNumber;
+    SocketHelpers::AddressInfo info;
+};
+
 DatagramSocket::DatagramSocket (bool canBroadcast, const SocketOptions& optionsIn)
     : options { optionsIn }
 {
@@ -836,9 +776,6 @@ DatagramSocket::DatagramSocket (bool canBroadcast, const SocketOptions& optionsI
 
 DatagramSocket::~DatagramSocket()
 {
-    if (lastServerAddress != nullptr)
-        freeaddrinfo (static_cast<struct addrinfo*> (lastServerAddress));
-
     shutdown();
 }
 
@@ -901,7 +838,9 @@ int DatagramSocket::waitUntilReady (bool readyForReading, int timeoutMsecs)
     if (handle < 0)
         return -1;
 
-    return SocketHelpers::waitForReadiness (handle, readLock, readyForReading, timeoutMsecs);
+    const auto operation = readyForReading ? SocketHelpers::Operation::read : SocketHelpers::Operation::write;
+
+    return SocketHelpers::waitForReadiness (handle, readLock, operation, timeoutMsecs);
 }
 
 int DatagramSocket::read (void* destBuffer, int maxBytesToRead, bool shouldBlock)
@@ -929,27 +868,28 @@ int DatagramSocket::write (const String& remoteHostname, int remotePortNumber,
 {
     jassert (SocketHelpers::isValidPortNumber (remotePortNumber));
 
-    if (handle < 0)
+    // Some platforms resolve an empty name to the local machine
+    if (handle < 0 || remoteHostname.isEmpty())
         return -1;
 
-    struct addrinfo*& info = reinterpret_cast<struct addrinfo*&> (lastServerAddress);
-
-    // getaddrinfo can be quite slow so cache the result of the address lookup
-    if (info == nullptr || remoteHostname != lastServerHost || remotePortNumber != lastServerPort)
+    // Looking up a host name can be quite slow, so cache the result
+    if (lastServerAddress == nullptr
+        || remoteHostname != lastServerAddress->hostName
+        || remotePortNumber != lastServerAddress->portNumber)
     {
-        if (info != nullptr)
-            freeaddrinfo (info);
+        auto info = SocketHelpers::getAddressInfo (true, remoteHostname, remotePortNumber, -1);
 
-        if ((info = SocketHelpers::getAddressInfo (true, remoteHostname, remotePortNumber)) == nullptr)
+        if (info == nullptr)
             return -1;
 
-        lastServerHost = remoteHostname;
-        lastServerPort = remotePortNumber;
+        lastServerAddress = std::make_unique<ServerAddress> (ServerAddress { remoteHostname, remotePortNumber, std::move (info) });
     }
+
+    const auto& info = *lastServerAddress->info;
 
     return (int) ::sendto ((SocketHandle) handle.load(), (const char*) sourceBuffer,
                            (juce_recvsend_size_t) numBytesToWrite, 0,
-                           info->ai_addr, (socklen_t) info->ai_addrlen);
+                           info.ai_addr, (socklen_t) info.ai_addrlen);
 }
 
 bool DatagramSocket::joinMulticast (const String& multicastIPAddress)
@@ -1038,6 +978,43 @@ struct SocketTests final : public UnitTest
             expect (static_cast<SocketHandle> (socket.getRawSocketHandle()) == invalidSocket);
         }
 
+        beginTest ("StreamingSocket connects to a host name");
+        {
+            StreamingSocket socketServer;
+            expect (socketServer.createListener (0, localHost.toString()));
+
+            StreamingSocket socket;
+            expect (socket.connect ("localhost", socketServer.getBoundPort(), 5000));
+        }
+
+       #if JUCE_WINDOWS
+        // SMODE TECH: Smode logs why a connection failed from WSAGetLastError(), a name under .invalid never resolves (RFC 6761)
+        // (dlrd/Smode-Issues#7915)
+        beginTest ("StreamingSocket tells why a host name lookup failed");
+        {
+            StreamingSocket socket;
+            expect (! socket.connect ("smode.invalid", portNum, 5000));
+            expectEquals (WSAGetLastError(), (int) WSAHOST_NOT_FOUND);
+        }
+       #endif
+
+        beginTest ("StreamingSocket stops waiting when a connection is refused");
+        {
+            const auto unusedPort = std::invoke ([&]
+            {
+                StreamingSocket socketServer;
+                expect (socketServer.createListener (0, localHost.toString()));
+                return socketServer.getBoundPort();
+            });
+
+            constexpr auto timeOutMillisecs = 20000;
+            const auto startTime = Time::getMillisecondCounter();
+
+            StreamingSocket socket;
+            expect (! socket.connect (localHost.toString(), unusedPort, timeOutMillisecs));
+            expectLessThan ((int) (Time::getMillisecondCounter() - startTime), timeOutMillisecs / 2);
+        }
+
         beginTest ("DatagramSocket");
         {
             DatagramSocket socket;
@@ -1054,6 +1031,27 @@ struct SocketTests final : public UnitTest
 
             expect (socket.getBoundPort() == -1);
             expect (static_cast<SocketHandle> (socket.getRawSocketHandle()) == invalidSocket);
+        }
+
+        beginTest ("DatagramSocket sends to a host name");
+        {
+            DatagramSocket receiver;
+            expect (receiver.bindToPort (0, localHost.toString()));
+
+            const char sent = 'x';
+            DatagramSocket sender;
+            expectEquals (sender.write ("localhost", receiver.getBoundPort(), &sent, 1), 1);
+
+            char received = 0;
+            expectEquals (receiver.waitUntilReady (true, 5000), 1);
+            expectEquals (receiver.read (&received, 1, false), 1);
+            expect (received == sent);
+        }
+
+        beginTest ("DatagramSocket doesn't send to an empty host name");
+        {
+            DatagramSocket socket;
+            expectEquals (socket.write ({}, portNum, "x", 1), -1);
         }
     }
 };
