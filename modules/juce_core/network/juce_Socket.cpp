@@ -761,7 +761,7 @@ struct DatagramSocket::ServerAddress
 };
 
 DatagramSocket::DatagramSocket (bool canBroadcast, const SocketOptions& optionsIn)
-    : options { optionsIn }
+    : options { optionsIn }, allowBroadcast { canBroadcast } // SMODE: for the socket bindToPort() creates again after shutdown()
 {
     SocketHelpers::initSockets();
 
